@@ -1,0 +1,607 @@
+namespace render_blood
+
+@derive(Copy)
+priv struct V3 { x: f32, y: f32, z: f32 }
+priv fn v(x: f32, y: f32, z: f32) -> V3 { V3 { x, y, z } }
+priv fn sub(a: V3, b: V3) -> V3 { v(a.x-b.x, a.y-b.y, a.z-b.z) }
+priv fn cross(a: V3, b: V3) -> V3 { v(a.y*b.z-a.z*b.y, a.z*b.x-a.x*b.z, a.x*b.y-a.y*b.x) }
+priv fn dot(a: V3, b: V3) -> f32 { a.x*b.x+a.y*b.y+a.z*b.z }
+priv fn unit(a: V3) -> V3 {
+    let inv = 1.0 / std.f32.sqrt(std.num.max(dot(a,a), 0.00000001))
+    v(a.x*inv, a.y*inv, a.z*inv)
+}
+priv fn lerp(a: V3, b: V3, t: f32) -> V3 { v(a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t,a.z+(b.z-a.z)*t) }
+priv fn channel(x: f32) -> u8 { (std.f32.clamp(x,0.0,1.0)*255.0+0.5).to_u8() }
+
+priv struct Camera {
+    eye: V3, forward: V3, right: V3, up: V3, scale: f32,
+    hx: f32, hy: f32, near: f32, far: f32, ortho: bool, shadow: bool, studio: bool,
+    fill1: V3, fill2: V3, weight1: f32, weight2: f32,
+}
+priv fn camera(eye: V3, target: V3, up: V3, w: u64, h: u64, scale: f32, near: f32, far: f32, ortho: bool) -> Camera {
+    let forward = unit(sub(target,eye))
+    let right = unit(cross(forward,up))
+    Camera { eye, forward, right, up: cross(right,forward), scale,
+        hx: w.to_f32()*0.5, hy: h.to_f32()*0.5, near, far, ortho, shadow: false, studio: false, fill1: unit(v(0.5,0.8,0.7)), fill2: unit(v(0.8,-0.5,0.9)), weight1: 0.42, weight2: 0.26 }
+}
+@derive(Copy)
+priv struct Vertex { p: V3, shade: f32, spec: f32 }
+@derive(Copy)
+priv struct Screen { x: f32, y: f32, depth: f32, s: f32, spec: f32 }
+priv fn project(c: Camera, a: Vertex) -> Screen {
+    let p = sub(a.p,c.eye)
+    let z = dot(p,c.forward)
+    let inv = 1.0 / z
+    let m = if c.ortho { c.hy / c.scale } else { c.hy / c.scale * inv }
+    let depth = if c.ortho { 1.0+(c.far-z) } else { inv }
+    Screen { x: c.hx + m*dot(p,c.right), y: c.hy - m*dot(p,c.up), depth,
+        s: if c.ortho { a.shade } else { a.shade*inv }, spec: if c.ortho { a.spec } else { a.spec*inv } }
+}
+priv fn edge(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
+    (bx-ax)*(py-ay)-(by-ay)*(px-ax)
+}
+priv struct Canvas { w: u64, h: u64, rgb: Vec<u8>, depth: Vec<f32> }
+priv fn blank(w: u64,h: u64) -> Canvas {
+    let rgb = Vec.filled<u8>(w*h*3, 0)
+    for y in 0..h {
+        let t = y.to_f32()/h.to_f32()
+        let r = channel(0.095+0.09*t)
+        let g = channel(0.125+0.12*t)
+        let b = channel(0.175+0.13*t)
+        for x in 0..w {
+            let i = (y*w+x)*3
+            rgb[i] = r
+            rgb[i+1] = g
+            rgb[i+2] = b
+        }
+    }
+    Canvas { w,h,rgb,depth: Vec.filled<f32>(w*h,0.0) }
+}
+priv fn raster(mut f: Canvas,c: Camera,a: Vertex,b: Vertex,d: Vertex,color: V3) {
+    let p = project(c,a)
+    let q = project(c,b)
+    let r = project(c,d)
+    let area = edge(p.x,p.y,q.x,q.y,r.x,r.y)
+    if std.f32.abs(area) < 0.00001 { return }
+    let x0 = std.f32.clamp(std.f32.floor(std.num.min(p.x,std.num.min(q.x,r.x))),0.0,f.w.to_f32()).to_u64()
+    let y0 = std.f32.clamp(std.f32.floor(std.num.min(p.y,std.num.min(q.y,r.y))),0.0,f.h.to_f32()).to_u64()
+    let x1 = std.f32.clamp(std.f32.ceil(std.num.max(p.x,std.num.max(q.x,r.x))),0.0,f.w.to_f32()).to_u64()
+    let y1 = std.f32.clamp(std.f32.ceil(std.num.max(p.y,std.num.max(q.y,r.y))),0.0,f.h.to_f32()).to_u64()
+    let ia = 1.0/area
+    let da = (q.y-r.y)*ia
+    let db = (r.y-p.y)*ia
+    let dc = (p.y-q.y)*ia
+    let start = x0.to_f32()+0.5
+    for y in y0..y1 {
+        let py = y.to_f32()+0.5
+        let wa = edge(q.x,q.y,r.x,r.y,start,py)*ia
+        let wb = edge(r.x,r.y,p.x,p.y,start,py)*ia
+        let wc = edge(p.x,p.y,q.x,q.y,start,py)*ia
+        for x in x0..x1 {
+            if wa >= -0.000001 && wb >= -0.000001 && wc >= -0.000001 {
+                let dep = wa*p.depth+wb*q.depth+wc*r.depth
+                let i = y*f.w+x
+                if dep > f.depth[i] {
+                    f.depth[i] = dep
+                    if !c.shadow {
+                    let shade0 = wa*p.s+wb*q.s+wc*r.s
+                    let s = if c.ortho { shade0 } else { shade0/dep }
+                    let hi0 = wa*p.spec+wb*q.spec+wc*r.spec
+                    let hi = if c.ortho { hi0 } else { hi0/dep }
+                    f.rgb[3*i] = shade_channel(color.x,s,hi)
+                    f.rgb[3*i+1] = shade_channel(color.y,s,hi)
+                    f.rgb[3*i+2] = shade_channel(color.z,s,hi)
+                    }
+                }
+            }
+            wa += da
+            wb += db
+            wc += dc
+        }
+    }
+}
+priv fn plane_clip(poly: [Vertex],c: Camera, cut: f32,sign: f32) -> Vec<Vertex> {
+    let out = Vec.with_capacity<Vertex>(5)
+    let a = poly[poly.len()-1]
+    let az = (dot(sub(a.p,c.eye),c.forward)-cut)*sign
+    for b in poly {
+        let bz = (dot(sub(b.p,c.eye),c.forward)-cut)*sign
+        if (az < 0.0) != (bz < 0.0) {
+            let t = az/(az-bz)
+            out.push(Vertex { p: lerp(a.p,b.p,t), shade: a.shade+(b.shade-a.shade)*t, spec: a.spec+(b.spec-a.spec)*t })
+        }
+        if bz >= 0.0 { out.push(b) }
+        a = b
+        az = bz
+    }
+    out
+}
+priv fn tri(mut f: Canvas,c: Camera,a: Vertex,b: Vertex,d: Vertex,col: V3) {
+    let za = dot(sub(a.p,c.eye),c.forward)
+    let zb = dot(sub(b.p,c.eye),c.forward)
+    let zd = dot(sub(d.p,c.eye),c.forward)
+    let lo = std.num.min(za,std.num.min(zb,zd))
+    let hi = std.num.max(za,std.num.max(zb,zd))
+    if hi < c.near || lo > c.far { return }
+    if lo >= c.near && hi <= c.far { raster(mut f,c,a,b,d,col); return }
+    let near_poly = plane_clip([a,b,d],c,c.near,1.0)
+    if near_poly.len() < 3 { return }
+    let poly = plane_clip(near_poly,c,c.far,-1.0)
+    if poly.len() < 3 { return }
+    for i in 1..poly.len()-1 { raster(mut f,c,poly[0],poly[i],poly[i+1],col) }
+}
+// Approximate display response: sqrt(linear irradiance) is a gamma~2 scaling
+// for already sRGB material colors. Highlights compress gently at white.
+priv fn shade_channel(c: f32,shade: f32,spec: f32) -> u8 {
+    let diffuse = std.f32.clamp(c*shade,0.0,0.96)
+    channel(diffuse+spec*(1.0-diffuse))
+}
+priv fn light_material(p: V3, n: V3, l: V3, c: Camera, rough: f32, metal: f32) -> Vertex {
+    if c.shadow { return Vertex { p, shade: 0.0, spec: 0.0 } }
+    if c.studio {
+        let direct = 0.95*std.num.max(0.0,dot(n,l)) + c.weight1*std.num.max(0.0,dot(n,c.fill1)) +
+            c.weight2*std.num.max(0.0,dot(n,c.fill2))
+        // VTK-inspired diffuse/ambient with no projected shadow.
+        let base = 0.80 + 0.13*std.f32.clamp(n.z+0.35,0.0,1.0)
+        let illum = std.f32.sqrt(base+(0.77-0.19*metal)*direct)
+        let see = unit(sub(c.eye,p))
+        let halfv = unit(v(l.x+see.x,l.y+see.y,l.z+see.z))
+        let ndh = std.num.max(0.0,dot(n,halfv))
+        let a = ndh*ndh
+        let b = a*a
+        let d = b*b
+        let highlight = if rough > 0.65 { b } else { if rough > 0.35 { d } else { d*d } }
+        let spec = (0.11+0.34*(1.0-rough)+0.27*metal)*highlight*std.num.max(0.0,dot(n,l))
+        return Vertex { p,shade: illum,spec }
+    }
+    let fill = unit(v(-l.x,-l.y,0.58))
+    let rim = unit(v(l.y,-l.x,0.9))
+    let key_amt = std.num.max(0.0,dot(n,l))
+    let fill_amt = std.num.max(0.0,dot(n,fill))
+    let rim_amt = std.num.max(0.0,dot(n,rim))
+    let hemi = 0.43 + 0.16*std.f32.clamp(n.z+0.4,0.0,1.0)
+    let diffuse = std.f32.sqrt(hemi + 0.98*key_amt + 0.40*fill_amt + 0.18*rim_amt)
+    let see = unit(sub(c.eye,p))
+    let h = unit(v(l.x+see.x,l.y+see.y,l.z+see.z))
+    let ndh = std.num.max(0.0,dot(n,h))
+    let s2 = ndh*ndh
+    let s4 = s2*s2
+    let s8 = s4*s4
+    let highlight = if rough > 0.65 { s4 } else { if rough > 0.35 { s8 } else { s8*s8 } }
+    let spec = (0.12+0.28*(1.0-rough)+0.27*metal)*highlight*key_amt
+    Vertex { p, shade: diffuse, spec }
+}
+priv fn light(p: V3,n: V3,l: V3,c: Camera) -> Vertex {
+    light_material(p,n,l,c,0.55,0.0)
+}
+
+priv fn rgb_ppm(f: Canvas) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(f.w*f.h*3+40)
+    body.push_str("P6\n${f.w} ${f.h}\n255\n")
+    body.push_bytes(f.rgb)
+    std.bytes.Bytes.into_vec(move body)
+}
+
+// Depth-edge contact darkening (not physical shadows, not raytraced AO).
+priv fn ao(mut f: Canvas,ortho: bool) {
+    for y in 4..f.h-4 {
+        for x in 4..f.w-4 {
+            let i = y*f.w+x
+            let d = f.depth[i]
+            if d == 0.0 { continue }
+            let occ: f32 = 0.0
+            for n in [i-4,i+4,i-4*f.w,i+4*f.w] {
+                let z = f.depth[n]
+                let delta = if ortho { z-d } else { if z > 0.0 { 1.0/d-1.0/z } else { 0.0 } }
+                if delta > 0.017 && delta < 0.24 { occ += 0.062 }
+            }
+            if occ == 0.0 { continue }
+            for k in 0..3 { f.rgb[3*i+k] = (f.rgb[3*i+k].to_f32()*(1.0-occ)).to_u8() }
+        }
+    }
+}
+priv fn ao_studio(mut f: Canvas,ortho: bool) {
+    for y in 5..f.h-5 {
+        for x in 5..f.w-5 {
+            let i = y*f.w+x
+            let d = f.depth[i]
+            if d <= 0.0 { continue }
+            let dist = if ortho { d } else { 1.0/d }
+            let occ: f32 = 0.0
+            for j in [i-5,i+5,i-5*f.w,i+5*f.w] {
+                let z = f.depth[j]
+                if z <= 0.0 || z <= d { continue }
+                let delta = if ortho { z-dist } else { dist-1.0/z }
+                if delta > 0.004 && delta < 0.10 {
+                    let rise = std.f32.clamp((delta-0.004)*80.0,0.0,1.0)
+                    let fall = std.f32.clamp((0.10-delta)*12.0,0.0,1.0)
+                    occ += 0.045*rise*fall
+                }
+            }
+            if occ <= 0.0 { continue }
+            for ch in 0..3 { f.rgb[3*i+ch] = (f.rgb[3*i+ch].to_f32()*(1.0-occ)).to_u8() }
+        }
+    }
+}
+priv fn quad(mut f: Canvas,c: Camera,l: V3,a: V3,b: V3,d: V3,e: V3,n: V3,color: V3) {
+    let pa = light(a,n,l,c)
+    let pb = light(b,n,l,c)
+    let pd = light(d,n,l,c)
+    let pe = light(e,n,l,c)
+    tri(mut f,c,pa,pb,pd,color)
+    tri(mut f,c,pa,pd,pe,color)
+}
+priv fn box_mesh(mut f: Canvas,c: Camera,l: V3,lo: V3,hi: V3,col: V3) {
+    let a = v(lo.x,lo.y,lo.z)
+    let b = v(hi.x,lo.y,lo.z)
+    let d = v(hi.x,hi.y,lo.z)
+    let e = v(lo.x,hi.y,lo.z)
+    let af = v(lo.x,lo.y,hi.z)
+    let bf = v(hi.x,lo.y,hi.z)
+    let df = v(hi.x,hi.y,hi.z)
+    let ef = v(lo.x,hi.y,hi.z)
+    quad(mut f,c,l,a,b,d,e,v(0.0,0.0,-1.0),col)
+    quad(mut f,c,l,af,bf,df,ef,v(0.0,0.0,1.0),col)
+    quad(mut f,c,l,a,b,bf,af,v(0.0,-1.0,0.0),col)
+    quad(mut f,c,l,e,d,df,ef,v(0.0,1.0,0.0),col)
+    quad(mut f,c,l,a,e,ef,af,v(-1.0,0.0,0.0),col)
+    quad(mut f,c,l,b,d,df,bf,v(1.0,0.0,0.0),col)
+}
+priv fn cyl(mut f: Canvas,c: Camera,l: V3,p: V3,radius: f32,h: f32,color: V3) {
+    for i in 0..48 {
+        let a = i.to_f32() * std.f32.TAU / 48.0
+        let b = (i+1).to_f32() * std.f32.TAU / 48.0
+        let u = v(std.f32.cos(a),std.f32.sin(a),0.0)
+        let w = v(std.f32.cos(b),std.f32.sin(b),0.0)
+        let q = v(p.x+radius*u.x,p.y+radius*u.y,p.z)
+        let r = v(p.x+radius*w.x,p.y+radius*w.y,p.z)
+        let qt = v(q.x,q.y,p.z+h)
+        let rt = v(r.x,r.y,p.z+h)
+        let n = v(0.0,0.0,1.0)
+        tri(mut f,c,light(q,u,l,c),light(r,w,l,c),light(rt,w,l,c),color)
+        tri(mut f,c,light(q,u,l,c),light(rt,w,l,c),light(qt,u,l,c),color)
+        tri(mut f,c,light(v(p.x,p.y,p.z+h),n,l,c),light(qt,n,l,c),light(rt,n,l,c),color)
+        let nb = v(0.0,0.0,-1.0)
+        tri(mut f,c,light(p,nb,l,c),light(q,nb,l,c),light(r,nb,l,c),color)
+    }
+}
+
+priv fn shadow_camera(center: V3, l: V3,scale: f32) -> Camera {
+    let eye = v(center.x+10.0*l.x,center.y+10.0*l.y,center.z+10.0*l.z)
+    let up = if std.f32.abs(l.z) > 0.95 { v(0.0,1.0,0.0) } else { v(0.0,0.0,1.0) }
+    let c = camera(eye,center,up,384,384,scale,0.05,24.0,true)
+    c.shadow = true
+    c
+}
+priv fn shadow_hit(m: Canvas,x: u64,y: u64,dep: f32,bias: f32) -> f32 {
+    if m.depth[y*m.w+x] > dep+bias { 1.0 } else { 0.0 }
+}
+// Position reconstruction from the camera Z buffer. Four tap PCF; shadows
+// attenuate key contribution, leaving ambient/fill. Clip outside coverage.
+priv fn cast_shadow(mut f: Canvas,c: Camera, m: Canvas, sc: Camera,bias: f32,tiled: bool) {
+    let dif = sub(c.eye,sc.eye)
+    let ox = dot(dif,sc.right)
+    let oy = dot(dif,sc.up)
+    let oz = dot(dif,sc.forward)
+    let sx = sc.hy/sc.scale
+    let k = c.scale/c.hy
+    let fr = dot(c.forward,sc.right)
+    let fu = dot(c.forward,sc.up)
+    let ff = dot(c.forward,sc.forward)
+    let rr = dot(c.right,sc.right)
+    let ru = dot(c.right,sc.up)
+    let rf = dot(c.right,sc.forward)
+    let ur = dot(c.up,sc.right)
+    let uu = dot(c.up,sc.up)
+    let uf = dot(c.up,sc.forward)
+    let step: u64 = if tiled { 2 } else { 1 }
+    for by in 0..(f.h+step-1)/step {
+        for bx in 0..(f.w+step-1)/step {
+            let px = bx*step
+            let py = by*step
+            let complete = tiled && px+1 < f.w && py+1 < f.h
+            let p0 = py*f.w+px
+            let d0 = f.depth[p0]
+            let common = if complete && d0 > 0.0 {
+                let d1 = f.depth[p0+1]
+                let d2 = f.depth[p0+f.w]
+                let d3 = f.depth[p0+f.w+1]
+                let spread = std.num.max(std.num.max(d0,d1),std.num.max(d2,d3))-
+                    std.num.min(std.num.min(d0,d1),std.num.min(d2,d3))
+                spread < if c.ortho { 0.008 } else { d0*0.008 }
+            } else { false }
+            let samples: u64 = if common || !tiled { 1 } else { 4 }
+            for sample_id in 0..samples {
+            let x = px+sample_id%2
+            let y = py+sample_id/2
+            if x >= f.w || y >= f.h { continue }
+            let cy = (c.hy-y.to_f32()-0.5)*k
+            let i = y*f.w+x
+            let depth = f.depth[i]
+            if depth <= 0.0 { continue }
+            let z = if c.ortho { c.far+1.0-depth } else { 1.0/depth }
+            let d = if c.ortho { 1.0 } else { z }
+            let rx = (x.to_f32()+0.5-c.hx)*k*d
+            let ry = cy*d
+            let u = sc.hx+sx*(ox+z*fr+rx*rr+ry*ur)
+            let v0 = sc.hy-sx*(oy+z*fu+rx*ru+ry*uu)
+            if u < 1.0 || v0 < 1.0 || u >= m.w.to_f32()-2.0 || v0 >= m.h.to_f32()-2.0 { continue }
+            let dep = 1.0+sc.far-(oz+z*ff+rx*rf+ry*uf)
+            let ix = u.to_u64()
+            let iy = v0.to_u64()
+            let dx = u-ix.to_f32()
+            let dy = v0-iy.to_f32()
+            let z00 = m.depth[iy*m.w+ix]
+            let z10 = m.depth[iy*m.w+ix+1]
+            let z01 = m.depth[(iy+1)*m.w+ix]
+            let z11 = m.depth[(iy+1)*m.w+ix+1]
+            let spread = std.num.max(std.num.max(z00,z10),std.num.max(z01,z11))-
+                std.num.min(std.num.min(z00,z10),std.num.min(z01,z11))
+            // Bias grows for sloped surfaces; cap avoids swallowing deep shadows.
+            let safe_bias = bias+std.num.min(0.045,spread*0.85)
+            let hits = shadow_hit(m,ix,iy,dep,safe_bias)*(1.0-dx)*(1.0-dy)+
+                shadow_hit(m,ix+1,iy,dep,safe_bias)*dx*(1.0-dy)+
+                shadow_hit(m,ix,iy+1,dep,safe_bias)*(1.0-dx)*dy+
+                shadow_hit(m,ix+1,iy+1,dep,safe_bias)*dx*dy
+            if hits == 0.0 { continue }
+            let atten = 1.0-0.20*hits
+            let count: u64 = if common { 4 } else { 1 }
+            for j in 0..count {
+                let idx = i+j%2+(j/2)*f.w
+                for ch in 0..3 {
+                    f.rgb[3*idx+ch] = (f.rgb[3*idx+ch].to_f32()*atten).to_u8()
+                }
+            }
+            }
+        }
+    }
+}
+
+priv fn demo_camera(w: u64,h: u64) -> Camera {
+    camera(v(3.55,-5.35,3.35),v(0.0,0.24,0.65),v(0.0,0.0,1.0),w,h,0.39,0.08,90.0,false)
+}
+priv fn demo_light() -> V3 { unit(v(-0.5,-0.8,1.4)) }
+priv fn demo_base(w: u64,h: u64,c: Camera,l: V3) -> Canvas {
+    let f = blank(w,h)
+    let table = v(0.22,0.30,0.36)
+    let wall = v(0.20,0.64,0.71)
+    let metal = v(0.56,0.66,0.70)
+    box_mesh(mut f,c,l,v(-6.0,-6.0,-0.09),v(6.0,6.0,0.0),table)
+    box_mesh(mut f,c,l,v(-1.16,-1.0,0.01),v(1.16,1.0,0.20),wall)
+    box_mesh(mut f,c,l,v(-0.97,-0.50,0.20),v(-0.79,0.66,1.62),wall)
+    box_mesh(mut f,c,l,v(0.79,-0.50,0.20),v(0.97,0.66,1.62),wall)
+    box_mesh(mut f,c,l,v(-0.79,0.51,0.20),v(0.79,0.67,1.62),wall)
+    box_mesh(mut f,c,l,v(-0.96,-0.55,1.62),v(0.96,0.69,1.80),metal)
+    f
+}
+priv fn copy_canvas(src: Canvas) -> Canvas {
+    Canvas { w: src.w, h: src.h, rgb: src.rgb.clone(), depth: src.depth.clone() }
+}
+priv fn demo_dynamic(base: Canvas,c: Camera,l: V3,t: f32) -> Canvas {
+    let f = copy_canvas(base)
+    let metal = v(0.56,0.66,0.70)
+    let z = 1.19-0.89*t*t*(3.0-2.0*t)
+    let orange = v(0.98,0.55,0.20)
+    box_mesh(mut f,c,l,v(-0.075,0.30,z),v(0.075,0.43,1.62),metal)
+    box_mesh(mut f,c,l,v(-0.68,-0.56,z-0.075),v(0.68,0.43,z),metal)
+    cyl(mut f,c,l,v(0.0,-0.16,z),0.40,0.11,orange)
+    cyl(mut f,c,l,v(0.0,-0.16,z+0.11),0.30,0.02,v(1.0,0.74,0.31))
+    f
+}
+priv fn demo(base: Canvas,shadow_base: Canvas,c: Camera,sc: Camera,l: V3,t: f32,tiled: bool) -> Canvas {
+    let f = demo_dynamic(base,c,l,t)
+    let sh = demo_dynamic(shadow_base,sc,l,t)
+    cast_shadow(mut f,c,sh,sc,0.047,tiled)
+    ao(mut f,false)
+    f
+}
+
+priv fn u32le(bytes: [u8],i: u64) -> u32 {
+    bytes[i].to_u32() | (bytes[i+1].to_u32() << 8) | (bytes[i+2].to_u32() << 16) | (bytes[i+3].to_u32() << 24)
+}
+priv fn read_f(bytes: [u8],i: u64) -> f32 { std.f32.from_bits(u32le(bytes,i)) }
+priv fn read_v(bytes: [u8],i: u64) -> V3 { v(read_f(bytes,i),read_f(bytes,i+4),read_f(bytes,i+8)) }
+priv fn valid(w: u64,h: u64) -> bool { w >= 16 && h >= 16 && w <= 2160 && h <= 3840 && w*h <= 2400000 }
+priv fn header_size(bytes: [u8]) -> u64 { if u32le(bytes,0) == 0x33534252 { 116 } else { 84 } }
+priv fn stride(bytes: [u8]) -> u64 { if u32le(bytes,0) == 0x31534252 { 84 } else { 92 } }
+priv fn mesh_valid(bytes: [u8]) -> bool {
+    if bytes.len() < 84 || (u32le(bytes,0) != 0x31534252 && u32le(bytes,0) != 0x32534252 && u32le(bytes,0) != 0x33534252) { return false }
+    let w = u32le(bytes,4).to_u64()
+    let h = u32le(bytes,8).to_u64()
+    let n = u32le(bytes,12).to_u64()
+    let flags = u32le(bytes,16)
+    if !valid(w,h) || n > 1000000 || bytes.len() != header_size(bytes)+n*stride(bytes) || flags > 1 { return false }
+    let scale = read_f(bytes,56)
+    let near = read_f(bytes,60)
+    let far = read_f(bytes,64)
+    if !std.f32.is_finite(scale) || scale <= 0.0 || !std.f32.is_finite(near) || near <= 0.0 || !std.f32.is_finite(far) || far <= near { return false }
+    true
+}
+priv fn mesh_camera(bytes: [u8]) -> Camera {
+    let w = u32le(bytes,4).to_u64()
+    let h = u32le(bytes,8).to_u64()
+    let flags = u32le(bytes,16)
+    let scale = read_f(bytes,56)
+    let near = read_f(bytes,60)
+    let far = read_f(bytes,64)
+    let eye = read_v(bytes,20)
+    let target = read_v(bytes,32)
+    let up = read_v(bytes,44)
+    let ortho = flags == 1
+    let c = camera(eye,target,up,w,h,scale,near,far,ortho)
+    if header_size(bytes) == 116 {
+        c.fill1 = unit(read_v(bytes,84))
+        c.weight1 = read_f(bytes,96)
+        c.fill2 = unit(read_v(bytes,100))
+        c.weight2 = read_f(bytes,112)
+    }
+    c
+}
+priv fn mesh_shadow_camera(c: Camera,l: V3) -> Camera {
+    let center = v(c.eye.x+1.6*c.forward.x,c.eye.y+1.6*c.forward.y,c.eye.z+1.6*c.forward.z)
+    shadow_camera(center,l,2.4)
+}
+priv fn paint_mesh_view(mut f: Canvas,bytes: [u8],c: Camera,l: V3) {
+    let n = u32le(bytes,12).to_u64()
+    for j in 0..n {
+        let size = stride(bytes)
+        let k = header_size(bytes)+size*j
+        let rough = if size == 92 { read_f(bytes,k+84) } else { 0.55 }
+        let metal = if size == 92 { read_f(bytes,k+88) } else { 0.0 }
+        tri(mut f,c,light_material(read_v(bytes,k),read_v(bytes,k+36),l,c,rough,metal),
+            light_material(read_v(bytes,k+12),read_v(bytes,k+48),l,c,rough,metal),
+            light_material(read_v(bytes,k+24),read_v(bytes,k+60),l,c,rough,metal),read_v(bytes,k+72))
+    }
+}
+priv fn mesh(bytes: [u8],tiled: bool,studio: bool) -> Option<Canvas> {
+    if !mesh_valid(bytes) { return .None }
+    let f = blank(u32le(bytes,4).to_u64(),u32le(bytes,8).to_u64())
+    let c = mesh_camera(bytes)
+    c.studio = studio
+    let l = unit(read_v(bytes,68))
+    paint_mesh_view(mut f,bytes,c,l)
+    if studio {
+        ao_studio(mut f,c.ortho)
+    } else {
+        let sc = mesh_shadow_camera(c,l)
+        let sh = blank(384,384)
+        paint_mesh_view(mut sh,bytes,sc,l)
+        cast_shadow(mut f,c,sh,sc,0.047,tiled)
+        ao(mut f,c.ortho)
+    }
+    .Some(move f)
+}
+priv fn same_view(a: [u8], b: [u8]) -> bool {
+    if header_size(a) != header_size(b) { return false }
+    for i in 0..header_size(a) {
+        if i >= 12 && i < 16 { continue }
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if (a.len() == 5 || a.len() == 7) && (a[0] == "demo" || a[0] == "demo-preview" || a[0] == "demo-cast") {
+            let tiled = a[0] == "demo-preview"
+            let studio = a[0] == "demo"
+            let w = std.num.parse_u64(a[2])?
+            let h = std.num.parse_u64(a[3])?
+            let frames = std.num.parse_u64(a[4])?
+            if !valid(w,h) || frames < 2 || frames > 480 { return 2 }
+            let start = if a.len() == 7 { std.num.parse_u64(a[5])? } else { 0 }
+            let end = if a.len() == 7 { std.num.parse_u64(a[6])? } else { frames }
+            if start >= end || end > frames { return 2 }
+            let c = demo_camera(w,h)
+            c.studio = studio
+            let l = demo_light()
+            let sc = shadow_camera(v(0.0,0.0,0.7),l,2.7)
+            let base = demo_base(w,h,c,l)
+            let shadow_base = if studio { blank(16,16) } else { demo_base(384,384,sc,l) }
+            for i in start..end {
+                let t = i.to_f32()/(frames-1).to_f32()
+                let f = if studio {
+                    let canvas = demo_dynamic(base,c,l,t)
+                    ao_studio(mut canvas,false)
+                    move canvas
+                } else { demo(base,shadow_base,c,sc,l,t,tiled) }
+                let path = "${a[1]}/$i.ppm"
+                std.sys.Fs.write(path,rgb_ppm(f))?
+            }
+            return 0
+        }
+        if a.len() >= 4 && (a[0] == "mesh-batch" || a[0] == "mesh-batch-preview" || a[0] == "mesh-batch-cast") && a.len() % 2 == 0 {
+            let tiled = a[0] == "mesh-batch-preview"
+            let studio = a[0] == "mesh-batch"
+            let bytes = std.sys.Fs.read(a[1])?
+            if !mesh_valid(bytes) { return 2 }
+            let base = blank(u32le(bytes,4).to_u64(),u32le(bytes,8).to_u64())
+            let c = mesh_camera(bytes)
+            c.studio = studio
+            let l = unit(read_v(bytes,68))
+            let sc = mesh_shadow_camera(c,l)
+            let shadow_base = if studio { blank(16,16) } else { blank(384,384) }
+            paint_mesh_view(mut base,bytes,c,l)
+            if !studio { paint_mesh_view(mut shadow_base,bytes,sc,l) }
+            let i: u64 = 2
+            while i < a.len() {
+                let dynamic = std.sys.Fs.read(a[i])?
+                if !mesh_valid(dynamic) || !same_view(bytes,dynamic) { return 2 }
+                let f = copy_canvas(base)
+                paint_mesh_view(mut f,dynamic,c,l)
+                if studio { ao_studio(mut f,c.ortho) } else {
+                    let sh = copy_canvas(shadow_base)
+                    paint_mesh_view(mut sh,dynamic,sc,l)
+                    cast_shadow(mut f,c,sh,sc,0.047,tiled)
+                    ao(mut f,c.ortho)
+                }
+                std.sys.Fs.write(a[i+1],rgb_ppm(f))?
+                i += 2
+            }
+            return 0
+        }
+        if a.len() == 3 && (a[0] == "mesh" || a[0] == "mesh-preview" || a[0] == "mesh-cast") {
+            let bytes = std.sys.Fs.read(a[1])?
+            let .Some(f) = mesh(bytes,a[0]=="mesh-preview",a[0]=="mesh") else { return 2 }
+            std.sys.Fs.write(a[2],rgb_ppm(f))?
+            return 0
+        }
+        std.sys.Stdio.eprintln("usage: render-blood demo DIR WIDTH HEIGHT FRAMES | mesh FRAME.rbs FRAME.ppm")
+        2
+    }
+}
+
+test "perspective near objects have higher depth" {
+    let c = camera(v(0.0,0.0,0.0),v(0.0,1.0,0.0),v(0.0,0.0,1.0),540,960,0.45,0.1,100.0,false)
+    let a = project(c,Vertex { p: v(0.0,1.0,0.0), shade: 1.0, spec: 0.0 })
+    let b = project(c,Vertex { p: v(0.0,2.0,0.0), shade: 1.0, spec: 0.0 })
+    assert a.x == 270.0
+    assert a.y == 480.0
+    assert a.depth > b.depth
+}
+test "wrong binary header rejected" {
+    assert mesh([],false,true).is_none()
+}
+test "near plane clipping retains visible fraction" {
+    let c = camera(v(0.0,0.0,0.0),v(0.0,1.0,0.0),v(0.0,0.0,1.0),540,960,0.45,0.1,100.0,false)
+    let a = Vertex { p: v(0.0,0.0,0.0),shade: 1.0, spec: 0.0 }
+    let b = Vertex { p: v(0.0,1.0,0.0),shade: 1.0, spec: 0.0 }
+    let d = Vertex { p: v(1.0,1.0,0.0),shade: 1.0, spec: 0.0 }
+    let clipped = plane_clip([a,b,d],c,0.1,1.0)
+    assert clipped.len() == 4
+}
+
+test "near triangle occludes a far triangle painted later" {
+    let f = blank(32,32)
+    let c = camera(v(0.0,0.0,0.0),v(0.0,1.0,0.0),v(0.0,0.0,1.0),32,32,0.45,0.1,100.0,false)
+    let normal = v(0.0,-1.0,0.0)
+    tri(mut f,c,light(v(-0.3,1.0,-0.3),normal,normal,c),light(v(0.3,1.0,-0.3),normal,normal,c),
+        light(v(0.0,1.0,0.3),normal,normal,c),v(0.9,0.0,0.0))
+    tri(mut f,c,light(v(-0.6,2.0,-0.6),normal,normal,c),light(v(0.6,2.0,-0.6),normal,normal,c),
+        light(v(0.0,2.0,0.6),normal,normal,c),v(0.0,0.8,0.0))
+    let i = 3*(16*32+16)
+    assert f.rgb[i] > 200
+    assert f.rgb[i] > f.rgb[i+1]+100
+}
+
+test "shadow lookup respects depth ordering and bias" {
+    let m = blank(16,16)
+    m.depth[2*16+2] = 8.0
+    assert shadow_hit(m,2,2,7.0,0.03) == 1.0
+    assert shadow_hit(m,2,2,7.99,0.03) == 0.0
+}
+test "facing key produces more light than facing away" {
+    let c = demo_camera(540,960)
+    let l = demo_light()
+    let a = light(v(0.0,0.0,0.0),l,l,c)
+    let b = light(v(0.0,0.0,0.0),v(-l.x,-l.y,-l.z),l,c)
+    assert a.shade > b.shade
+}
+
+test "studio has nonzero fill away from key" {
+    let c = demo_camera(540,960)
+    c.studio = true
+    let l = demo_light()
+    let a = light(v(0.0,0.0,0.0),v(-l.x,-l.y,-l.z),l,c)
+    assert a.shade > 0.80
+}
