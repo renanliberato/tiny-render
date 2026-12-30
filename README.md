@@ -4,11 +4,17 @@
 
 Tiny Render turns evaluated triangle meshes, cameras and basic materials into frames without a GPU, editor or game engine. The default *Studio* preset is deliberately soft: ambient and directional fills, local contact occlusion, no projected shadow map. Python adapters handle mesh packing, image conversion and parallel jobs; pixels are drawn by the native Blood executable.
 
-## Example workflow
+## Tiny Render in action
 
-[![Illustrative short animation — click to play](examples/elevador-privativo-preview.gif)](examples/elevador-privativo.mp4)
+![Native Tiny Render scene, rasterized on the CPU](examples/native-demo.gif)
 
-An illustrative animated short showing the kind of visual storytelling a code-driven workflow can support. It was rendered with a **different backend (ModernGL/llvmpipe)**, not Tiny Render, and is not a renderer output or benchmark. To render an actual Tiny Render demo locally, follow Quick start below.
+A deterministic procedural scene rendered by Tiny Render itself. Reproduce it using the smoke test in Quick start.
+
+## Example animation workflow
+
+https://github.com/user-attachments/assets/4948a537-b87a-4886-981a-a8838d57a2b9
+
+**Doze andares e uma casquinha** — an 81-second illustrative short showing the kind of visual storytelling a code-driven workflow can support. It was rendered with a **different backend (ModernGL/llvmpipe)**, not Tiny Render, and is not a renderer output or benchmark. [Original 720 × 1280 MP4](examples/elevador-privativo.mp4) · [Animated preview](examples/elevador-privativo-preview.gif). The inline player uses a smaller viewing copy.
 
 ## Features
 
